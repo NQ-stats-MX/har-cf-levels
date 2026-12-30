@@ -1,0 +1,917 @@
+//@version=6
+indicator("HAR-YZ Cornish-Fisher & KDE Structural Levels (Session-Native)", shorttitle = "HAR-CF Levels v2.6", overlay = true, max_bars_back = 5000, max_lines_count = 500, max_labels_count = 500, max_boxes_count = 500)
+
+// ===================================================================================================================
+// ARCHITECTURE OVERVIEW (v2.6 — v2.4 Base + Toggleable Log-HAR Cascade + Live H/L Empirical Range Budget Caps)
+// 1. Dual Zero-Lookahead Engine: Yang-Zhang on "D" (Full Day) + Rogers-Satchell/OC on "30" (8 Intraday Presets)
+// 2. Toggleable Log-HAR Variance Cascade + Asymmetric HAR-RSV (Patton-Sheppard downside leverage on Fast HAR)
+// 3. Self-Healing Calibration: Causal Bayesian shrinkage toward empirical excursion / sqrt(2/pi) ratio
+// 4. Custom Touch Probabilities via Acklam Inverse Normal CDF + 4th-order Cornish-Fisher warp (Maillard clamp)
+// 5. Empirical Rolling Median/Mean Session Range Budget: Live H/L Exhaustion Caps + Gas Left HUD + % In EMP CAL
+// 6. Prior Same-Session KDE-POC + Welford Anchored VWAP & Stdev Bands + On-Chart Confluence Circles + Rem 1σ Budget
+// ===================================================================================================================
+
+// ===================================================================================================================
+// 1. Inputs
+// ===================================================================================================================
+var string g_SESS = "========= Session Preset =========="
+sessPreset = input.string("Full Day (Daily)", "Session Preset",
+     options = [
+         "Full Day (Daily)",
+         "NY AM (09:30-12:00)",
+         "NY Lunch (12:00-14:00)",
+         "NY PM (14:00-16:00)",
+         "NY RTH (09:30-16:00)",
+         "Globex (18:00-20:00)",
+         "Asia (19:00-02:00)",
+         "Midnight to Close (00:00-16:00)",
+         "Custom"
+     ], group = g_SESS)
+customSess = input.session("0930-1200", "Custom Session (HHMM-HHMM)", group = g_SESS)
+sessTz     = input.string("America/New_York", "Session Timezone", options = ["America/New_York", "America/Chicago", "Europe/London", "Asia/Tokyo", "UTC"], group = g_SESS)
+
+var string g_MODEL = "========= HAR-YZ & Cornish-Fisher Model =========="
+lenFast    = input.int(5,    "HAR Fast window (sessions)",   minval = 3,  maxval = 20,  group = g_MODEL)
+lenMed     = input.int(21,   "HAR Medium window (sessions)", minval = 10, maxval = 60,  group = g_MODEL)
+lenSlow    = input.int(63,   "HAR Slow window (sessions)",   minval = 30, maxval = 252, group = g_MODEL)
+wFast      = input.float(0.35, "Weight: Fast", minval = 0.0, maxval = 1.0, step = 0.05, inline = "w", group = g_MODEL)
+wMed       = input.float(0.40, "Med",          minval = 0.0, maxval = 1.0, step = 0.05, inline = "w", group = g_MODEL)
+wSlow      = input.float(0.25, "Slow",         minval = 0.0, maxval = 1.0, step = 0.05, inline = "w", group = g_MODEL)
+momLen     = input.int(126,  "Skew / Kurtosis / Calibration lookback", minval = 30, maxval = 504, group = g_MODEL)
+anchorMode = input.string("Prior Close", "Daily Anchor (Full Day only)", options = ["Prior Close", "Session Open"], group = g_MODEL,
+     tooltip = "Applies to Full Day (Daily) mode. Intraday session presets always anchor to the Session Open.")
+useLogHar  = input.bool(true, "Use Log-HAR Variance Cascade (Outlier-Immune)", group = g_MODEL,
+     tooltip = "Combines Fast/Med/Slow variances in log-variance space exp(sum w_i ln v_i) to dampen single-session macro shocks.")
+useCF      = input.bool(true, "Apply Cornish-Fisher Skew/Kurtosis Warp", group = g_MODEL)
+useHarRsv  = input.bool(true, "Apply Asymmetric HAR-RSV (Downside Leverage)", group = g_MODEL,
+     tooltip = "Patton-Sheppard semi-variance tilt: weights negative-return variance higher in the fast HAR window.")
+useAutoCal = input.bool(true, "Self-Healing Calibration (Empirical Shrinkage)", group = g_MODEL,
+     tooltip = "Causally scales HAR sigma via Bayesian shrinkage toward empirical excursion / sqrt(2/pi) so EMP CAL hugs targets.")
+
+var string g_TOUCH = "========= Custom Touch Probability Levels (%) =========="
+showL1     = input.bool(true,  "Level 1 Touch %", inline = "l1", group = g_TOUCH)
+pct1       = input.float(50.0, "", minval = 0.1, maxval = 95.0, step = 0.5, inline = "l1", group = g_TOUCH)
+showL2     = input.bool(true,  "Level 2 Touch %", inline = "l2", group = g_TOUCH)
+pct2       = input.float(20.0, "", minval = 0.1, maxval = 95.0, step = 0.5, inline = "l2", group = g_TOUCH)
+showL3     = input.bool(true,  "Level 3 Touch %", inline = "l3", group = g_TOUCH)
+pct3       = input.float(5.0,  "", minval = 0.1, maxval = 95.0, step = 0.5, inline = "l3", group = g_TOUCH)
+showL4     = input.bool(true,  "Level 4 Touch %", inline = "l4", group = g_TOUCH)
+pct4       = input.float(1.0,  "", minval = 0.1, maxval = 95.0, step = 0.5, inline = "l4", group = g_TOUCH)
+
+var string g_STRUCT = "========= Structural Attractors & Display =========="
+keepSess   = input.int(3,    "Keep drawings for last N sessions", minval = 1, maxval = 15, group = g_STRUCT)
+showBudget = input.bool(true, "Show Range Budget Exhaustion Caps", inline = "bgt", group = g_STRUCT,
+     tooltip = "Dynamic session exhaustion caps anchored to live Session Low + Range Budget (Upper Cap) and Session High - Range Budget (Lower Cap).")
+budgetStat = input.string("Median", "", options = ["Median", "Mean"], inline = "bgt", group = g_STRUCT)
+showKdePoc = input.bool(true, "Show Prior Session KDE-POC (Liquidity Mode)", group = g_STRUCT)
+showVwap   = input.bool(true, "Show Live Session VWAP", group = g_STRUCT)
+showConf   = input.bool(true, "Show HAR-CF × VWAP Confluence Circles", group = g_STRUCT,
+     tooltip = "Marks confirmed bars tagging L2/L3/L4 in spatial confluence with an active VWAP Stdev Band.")
+showLabels = input.bool(true, "Show Level Labels (current session)", group = g_STRUCT)
+projBars   = input.int(16,   "Extend active session lines (bars)", minval = 0, maxval = 100, group = g_STRUCT)
+
+var string g_VBAND = "========= VWAP Stdev Bands (Canonical Lab) =========="
+showVb1    = input.bool(true,  "Band 1", inline = "vb1", group = g_VBAND)
+vbMult1    = input.float(1.236, "", minval = 0.1, maxval = 10.0, step = 0.001, inline = "vb1", group = g_VBAND)
+vbCol1     = input.color(color.new(#6C8A9E, 35), "", inline = "vb1", group = g_VBAND)
+
+showVb2    = input.bool(true,  "Band 2", inline = "vb2", group = g_VBAND)
+vbMult2    = input.float(1.618, "", minval = 0.1, maxval = 10.0, step = 0.001, inline = "vb2", group = g_VBAND)
+vbCol2     = input.color(color.new(#4A6B82, 25), "", inline = "vb2", group = g_VBAND)
+
+showVb3    = input.bool(true,  "Band 3", inline = "vb3", group = g_VBAND)
+vbMult3    = input.float(2.618, "", minval = 0.1, maxval = 10.0, step = 0.001, inline = "vb3", group = g_VBAND)
+vbCol3     = input.color(color.new(#012A4A, 20), "", inline = "vb3", group = g_VBAND)
+
+var string g_UI = "========= Canonical Lab Theme & HUD =========="
+theme      = input.string("Canonical Light", "Theme", options = ["Canonical Light", "Canonical Dark"], group = g_UI)
+showHud    = input.bool(true, "Show Quant Telemetry HUD", group = g_UI)
+hudPos     = input.string("Top Right", "HUD Position", options = ["Top Right", "Top Left", "Bottom Right", "Bottom Left"], group = g_UI)
+hudSize    = input.string("Small", "HUD Text Size", options = ["Tiny", "Small", "Normal"], group = g_UI)
+
+// Resolve session preset & expected duration (minutes) for Brownian-Bridge Remaining Budget
+bool isDaily = sessPreset == "Full Day (Daily)"
+string activeSess = switch sessPreset
+    "NY AM (09:30-12:00)"             => "0930-1200"
+    "NY Lunch (12:00-14:00)"          => "1200-1400"
+    "NY PM (14:00-16:00)"             => "1400-1600"
+    "NY RTH (09:30-16:00)"            => "0930-1600"
+    "Globex (18:00-20:00)"            => "1800-2000"
+    "Asia (19:00-02:00)"              => "1900-0200"
+    "Midnight to Close (00:00-16:00)" => "0000-1600"
+    "Custom"                          => customSess
+    => "0000-0000"
+
+string shortSessName = switch sessPreset
+    "Full Day (Daily)"                => "DAILY"
+    "NY AM (09:30-12:00)"             => "NY AM"
+    "NY Lunch (12:00-14:00)"          => "NY LUNCH"
+    "NY PM (14:00-16:00)"             => "NY PM"
+    "NY RTH (09:30-16:00)"            => "NY RTH"
+    "Globex (18:00-20:00)"            => "GLOBEX"
+    "Asia (19:00-02:00)"              => "ASIA"
+    "Midnight to Close (00:00-16:00)" => "MID-CLOSE"
+    => "CUSTOM"
+
+float defaultDurMin = switch sessPreset
+    "NY AM (09:30-12:00)"             => 150.0
+    "NY Lunch (12:00-14:00)"          => 120.0
+    "NY PM (14:00-16:00)"             => 120.0
+    "NY RTH (09:30-16:00)"            => 390.0
+    "Globex (18:00-20:00)"            => 120.0
+    "Asia (19:00-02:00)"              => 420.0
+    "Midnight to Close (00:00-16:00)" => 960.0
+    "Full Day (Daily)"                => (syminfo.type == "stock" or syminfo.type == "dr") ? 390.0 : 1380.0
+    => 150.0
+
+// ===================================================================================================================
+// 2. Mathematical Helper Functions
+// ===================================================================================================================
+var float THEO_EXCURSION = math.sqrt(2.0 / math.pi)  // E[max_{0<=s<=1} W_s] = 0.79788456
+
+f_yzVar(float oRet, float cRet, float rsVal, int n) =>
+    float vo  = ta.variance(oRet, n, false)
+    float vc  = ta.variance(cRet, n, false)
+    float vrs = ta.sma(rsVal, n)
+    float k   = 0.34 / (1.34 + float(n + 1) / float(n - 1))
+    float v   = vo + k * vc + (1.0 - k) * vrs
+    math.max(v, 1e-10)
+
+// Acklam Rational Approximation: Maps Touch Probability P (%) -> positive Gaussian z = Phi^-1(1 - P/200)
+f_touchPctToZ(float touchPct) =>
+    float q = math.max(0.0005, math.min(0.495, touchPct / 200.0))
+    float z = 0.0
+    if q < 0.02425
+        float r   = math.sqrt(-2.0 * math.log(q))
+        float num = (((((-7.784894002430293e-03 * r - 3.223964580411365e-01) * r - 2.400758277161838e+00) * r - 2.549732539343734e+00) * r + 4.374664141464968e+00) * r + 2.938163982698783e+00)
+        float den = ((((7.784695709041462e-03 * r + 3.224671290700398e-01) * r + 2.445134137142996e+00) * r + 3.754408661907416e+00) * r + 1.0)
+        z := -(num / den)
+    else
+        float u   = q - 0.5
+        float r   = u * u
+        float num = (((((-3.969683028665376e+01 * r + 2.209460984245205e+02) * r - 2.759285104469687e+02) * r + 1.383577518672690e+02) * r - 3.066479806614716e+01) * r + 2.506628277459239e+00) * u
+        float den = (((((-5.447609879822406e+01 * r + 1.615858368580409e+02) * r - 1.556989798598866e+02) * r + 6.680131188771972e+01) * r - 1.328068155288572e+01) * r + 1.0)
+        z := -(num / den)
+    z
+
+f_cfZ(float z, float s, float k) =>
+    float z2 = z * z
+    float z3 = z2 * z
+    z + (z2 - 1.0) * s / 6.0 + (z3 - 3.0 * z) * k / 24.0 - (2.0 * z3 - 5.0 * z) * s * s / 36.0
+
+f_normTailProb(float zAbs) =>
+    float x = zAbs / math.sqrt(2.0)
+    float t = 1.0 / (1.0 + 0.3275911 * x)
+    float poly = t * (0.254829592 + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))))
+    float erfcVal = poly * math.exp(-x * x)
+    0.5 * erfcVal
+
+f_fmtPct(float p) =>
+    math.abs(p - math.round(p)) < 0.05 ? str.tostring(p, "0") + "%" : str.tostring(p, "0.0") + "%"
+
+// Array stats helpers for session-native & range budget engines
+f_pushCap(array<float> arr, float val, int maxLen) =>
+    array.push(arr, val)
+    if array.size(arr) > maxLen
+        array.shift(arr)
+
+f_arrSum(array<float> arr, int n) =>
+    int sz  = array.size(arr)
+    int cnt = math.min(sz, n)
+    if cnt <= 0
+        0.0
+    else
+        float s = 0.0
+        for i = sz - cnt to sz - 1
+            s += array.get(arr, i)
+        s
+
+f_arrMean(array<float> arr, int n) =>
+    int sz  = array.size(arr)
+    int cnt = math.min(sz, n)
+    if cnt <= 0
+        na
+    else
+        f_arrSum(arr, cnt) / float(cnt)
+
+f_arrMedian(array<float> arr) =>
+    int sz = array.size(arr)
+    if sz == 0
+        na
+    else
+        array<float> s = array.copy(arr)
+        array.sort(s, order.ascending)
+        int mid = int(sz / 2)
+        sz % 2 == 1 ? array.get(s, mid) : 0.5 * (array.get(s, mid - 1) + array.get(s, mid))
+
+f_arrVar(array<float> arr, int n) =>
+    int sz  = array.size(arr)
+    int cnt = math.min(sz, n)
+    if cnt < 2
+        na
+    else
+        float m  = f_arrMean(arr, cnt)
+        float ss = 0.0
+        for i = sz - cnt to sz - 1
+            float d = array.get(arr, i) - m
+            ss += d * d
+        ss / float(cnt - 1)
+
+f_sessVar(array<float> arrCRet, array<float> arrRS, int n) =>
+    float vc  = f_arrVar(arrCRet, n)
+    float vrs = f_arrMean(arrRS, n)
+    if na(vc) or na(vrs)
+        na
+    else
+        float k = 0.34 / (1.34 + float(n + 1) / float(n - 1))
+        math.max(k * vc + (1.0 - k) * vrs, 1e-10)
+
+float zLvl1 = f_touchPctToZ(pct1)
+float zLvl2 = f_touchPctToZ(pct2)
+float zLvl3 = f_touchPctToZ(pct3)
+float zLvl4 = f_touchPctToZ(pct4)
+
+// ===================================================================================================================
+// 3A. Zero-Lookahead Daily Engine (Full Day Preset)
+// ===================================================================================================================
+f_dailyEngine(float z1, float z2, float z3, float z4) =>
+    float o1 = open[1]
+    float h1 = high[1]
+    float l1 = low[1]
+    float c1 = close[1]
+    float c2 = close[2]
+
+    float oRet  = (not na(o1) and not na(c2) and o1 > 0.0 and c2 > 0.0) ? math.log(o1 / c2) : na
+    float cRet  = (not na(c1) and not na(o1) and c1 > 0.0 and o1 > 0.0) ? math.log(c1 / o1) : na
+    float ccRet = (not na(c1) and not na(c2) and c1 > 0.0 and c2 > 0.0) ? math.log(c1 / c2) : na
+    float rs    = (not na(h1) and not na(l1) and not na(o1) and not na(c1) and l1 > 0.0 and o1 > 0.0 and c1 > 0.0) ?
+         math.max(0.0, math.log(h1 / c1) * math.log(h1 / o1) + math.log(l1 / c1) * math.log(l1 / o1)) : na
+
+    float vF = f_yzVar(oRet, cRet, rs, lenFast)
+    float vM = f_yzVar(oRet, cRet, rs, lenMed)
+    float vS = f_yzVar(oRet, cRet, rs, lenSlow)
+
+    // Patton-Sheppard Asymmetric Semi-Variance (HAR-RSV) leverage tilt on Fast component
+    float negSq     = (not na(ccRet) and ccRet < 0.0) ? (ccRet * ccRet) : 0.0
+    float totSq     = not na(ccRet) ? (ccRet * ccRet) : 0.0
+    float sumNegF   = math.sum(negSq, lenFast)
+    float sumTotF   = math.sum(totSq, lenFast)
+    float negShareF = sumTotF > 1e-12 ? (sumNegF / sumTotF) : 0.50
+    float vFEff     = useHarRsv ? math.max(1e-10, vF * (1.0 + 0.60 * (negShareF - 0.50))) : vF
+
+    // Toggleable Log-HAR Variance Cascade vs Linear HAR
+    float wSum   = math.max(wFast + wMed + wSlow, 1e-6)
+    float harVar = useLogHar ?
+         math.exp((wFast * math.log(math.max(vFEff, 1e-10)) + wMed * math.log(math.max(vM, 1e-10)) + wSlow * math.log(math.max(vS, 1e-10))) / wSum) :
+         (wFast * vFEff + wMed * vM + wSlow * vS) / wSum
+    float rawSig = math.sqrt(math.max(harVar, 1e-10))
+    float rvr    = math.sqrt(vFEff) / math.sqrt(vS)
+
+    // Empirical Rolling Median/Mean Session Log-Range Budget + Out-of-Sample Containment EMP CAL
+    float rngLog = (not na(h1) and not na(l1) and l1 > 0.0 and h1 >= l1) ? math.log(h1 / l1) : na
+    array<float> rngWin = array.new<float>()
+    for i = 0 to momLen - 1
+        float ri = rngLog[i]
+        if not na(ri)
+            array.push(rngWin, ri)
+    int   nRng   = array.size(rngWin)
+    float rBud   = nRng >= 10 ? (budgetStat == "Median" ? f_arrMedian(rngWin) : f_arrMean(rngWin, nRng)) : na
+    float hitRng = (not na(rngLog) and not na(rBud[1]) and rBud[1] > 0.0) ? (rngLog <= rBud[1] ? 100.0 : 0.0) : na
+    float calRng = ta.sma(hitRng, momLen)
+
+    // Self-Healing Calibration: causal empirical excursion ratio vs sqrt(2/pi) with Bayesian shrinkage (n0 = 20)
+    float anc1    = anchorMode == "Prior Close" ? (na(c2) ? o1 : c2) : o1
+    bool  validEx = not na(rawSig[1]) and rawSig[1] > 1e-8 and not na(anc1) and anc1 > 0.0 and not na(h1) and not na(l1) and l1 > 0.0
+    float avgEx1  = validEx ? 0.5 * (math.max(0.0, math.log(h1 / anc1)) + math.max(0.0, math.log(anc1 / l1))) / rawSig[1] : na
+
+    float sumEx = 0.0
+    int   cntEx = 0
+    for i = 0 to momLen - 1
+        float ei = avgEx1[i]
+        if not na(ei)
+            sumEx += ei
+            cntEx += 1
+    float rawGamma  = cntEx >= 10 ? (sumEx / float(cntEx)) / THEO_EXCURSION : 1.0
+    float gammaHeal = math.max(0.70, math.min(1.40, (float(cntEx) * rawGamma + 20.0) / (float(cntEx) + 20.0)))
+    float calMult   = useAutoCal ? gammaHeal : 1.0
+    float harSig    = rawSig * calMult
+
+    // Higher Moments (standardized by prior causal rawSig)
+    float zStd = (not na(ccRet) and not na(rawSig[1]) and rawSig[1] > 0.0) ? ccRet / rawSig[1] : na
+    float sumZ = 0.0
+    int   cntZ = 0
+    for i = 0 to momLen - 1
+        float zi = zStd[i]
+        if not na(zi)
+            sumZ += zi
+            cntZ += 1
+
+    float meanZ = cntZ >= 20 ? sumZ / float(cntZ) : na
+    float m2 = 0.0, float m3 = 0.0, float m4 = 0.0
+    if not na(meanZ)
+        for i = 0 to momLen - 1
+            float zi = zStd[i]
+            if not na(zi)
+                float d  = zi - meanZ
+                float d2 = d * d
+                m2 += d2
+                m3 += d2 * d
+                m4 += d2 * d2
+        m2 /= float(cntZ)
+        m3 /= float(cntZ)
+        m4 /= float(cntZ)
+
+    float rawSkew = (not na(meanZ) and m2 > 1e-10) ? m3 / math.pow(m2, 1.5) : 0.0
+    float rawKurt = (not na(meanZ) and m2 > 1e-10) ? (m4 / (m2 * m2)) - 3.0 : 0.0
+
+    float kEff = useCF ? math.max(0.0, math.min(3.5, rawKurt)) : 0.0
+    float sLim = math.min(0.85, 0.35 + 0.30 * math.sqrt(kEff))
+    float sEff = useCF ? math.max(-sLim, math.min(sLim, rawSkew)) : 0.0
+
+    // Out-of-Sample EMP CAL grading against PRIOR causal healed forecast
+    float sigPrev = harSig[1]
+    float sPrev   = sEff[1]
+    float kPrev   = kEff[1]
+    bool  validC  = not na(sigPrev) and not na(anc1) and anc1 > 0.0 and not na(h1) and not na(l1)
+
+    float p1U = validC ? anc1 * math.exp(f_cfZ( z1, sPrev, kPrev) * sigPrev) : na
+    float p1D = validC ? anc1 * math.exp(f_cfZ(-z1, sPrev, kPrev) * sigPrev) : na
+    float p2U = validC ? anc1 * math.exp(f_cfZ( z2, sPrev, kPrev) * sigPrev) : na
+    float p2D = validC ? anc1 * math.exp(f_cfZ(-z2, sPrev, kPrev) * sigPrev) : na
+    float p3U = validC ? anc1 * math.exp(f_cfZ( z3, sPrev, kPrev) * sigPrev) : na
+    float p3D = validC ? anc1 * math.exp(f_cfZ(-z3, sPrev, kPrev) * sigPrev) : na
+    float p4U = validC ? anc1 * math.exp(f_cfZ( z4, sPrev, kPrev) * sigPrev) : na
+    float p4D = validC ? anc1 * math.exp(f_cfZ(-z4, sPrev, kPrev) * sigPrev) : na
+
+    float hit1 = validC ? 50.0 * ((h1 >= p1U ? 1.0 : 0.0) + (l1 <= p1D ? 1.0 : 0.0)) : na
+    float hit2 = validC ? 50.0 * ((h1 >= p2U ? 1.0 : 0.0) + (l1 <= p2D ? 1.0 : 0.0)) : na
+    float hit3 = validC ? 50.0 * ((h1 >= p3U ? 1.0 : 0.0) + (l1 <= p3D ? 1.0 : 0.0)) : na
+    float hit4 = validC ? 50.0 * ((h1 >= p4U ? 1.0 : 0.0) + (l1 <= p4D ? 1.0 : 0.0)) : na
+
+    float cal1 = ta.sma(hit1, momLen)
+    float cal2 = ta.sma(hit2, momLen)
+    float cal3 = ta.sma(hit3, momLen)
+    float cal4 = ta.sma(hit4, momLen)
+
+    [c1, harSig, rvr, sEff, kEff, rawSkew, rawKurt, cal1, cal2, cal3, cal4, calMult, rBud, calRng]
+
+// ===================================================================================================================
+// 3B. Zero-Lookahead Session-Native Engine (Reconstructed on 30m Bars)
+// ===================================================================================================================
+f_sessionEngine(string sessSpec, string tz, float z1, float z2, float z3, float z4) =>
+    var array<float> arrCRet   = array.new<float>()
+    var array<float> arrRS     = array.new<float>()
+    var array<float> arrNegV   = array.new<float>()
+    var array<float> arrTotV   = array.new<float>()
+    var array<float> arrAvgEx  = array.new<float>()
+    var array<float> arrZStd   = array.new<float>()
+    var array<float> arrHit1   = array.new<float>()
+    var array<float> arrHit2   = array.new<float>()
+    var array<float> arrHit3   = array.new<float>()
+    var array<float> arrHit4   = array.new<float>()
+    var array<float> arrRng    = array.new<float>()
+    var array<float> arrHitRng = array.new<float>()
+
+    var float sO = na, var float sH = na, var float sL = na, var float sC = na
+    var float lastClose  = na
+    var float rawSig     = na
+    var float outSig     = na
+    var float outCalMult = 1.0
+    var float outRvr     = na
+    var float outSkew    = 0.0
+    var float outKurt    = 0.0
+    var float outRawS    = 0.0
+    var float outRawK    = 0.0
+    var float outCal1    = na
+    var float outCal2    = na
+    var float outCal3    = na
+    var float outCal4    = na
+    var float outRBud    = na
+    var float outCalRng  = na
+
+    bool inS    = not na(time(timeframe.period, sessSpec, tz))
+    bool startS = inS and not inS[1]
+    bool endS   = not inS and inS[1]
+
+    if endS and not na(sO) and sO > 0.0 and not na(sC) and sC > 0.0 and not na(sL) and sL > 0.0 and sH >= sL
+        lastClose := sC
+        float cRet   = math.log(sC / sO)
+        float rs     = math.max(0.0, math.log(sH / sC) * math.log(sH / sO) + math.log(sL / sC) * math.log(sL / sO))
+        float rngLog = math.log(sH / sL)
+
+        // 1. Out-of-sample EMP CAL grading against causal healed forecast & range budget active before this session opened
+        if not na(outSig) and outSig > 0.0
+            float p1U = sO * math.exp(f_cfZ( z1, outSkew, outKurt) * outSig)
+            float p1D = sO * math.exp(f_cfZ(-z1, outSkew, outKurt) * outSig)
+            float p2U = sO * math.exp(f_cfZ( z2, outSkew, outKurt) * outSig)
+            float p2D = sO * math.exp(f_cfZ(-z2, outSkew, outKurt) * outSig)
+            float p3U = sO * math.exp(f_cfZ( z3, outSkew, outKurt) * outSig)
+            float p3D = sO * math.exp(f_cfZ(-z3, outSkew, outKurt) * outSig)
+            float p4U = sO * math.exp(f_cfZ( z4, outSkew, outKurt) * outSig)
+            float p4D = sO * math.exp(f_cfZ(-z4, outSkew, outKurt) * outSig)
+            f_pushCap(arrHit1, 50.0 * ((sH >= p1U ? 1.0 : 0.0) + (sL <= p1D ? 1.0 : 0.0)), momLen)
+            f_pushCap(arrHit2, 50.0 * ((sH >= p2U ? 1.0 : 0.0) + (sL <= p2D ? 1.0 : 0.0)), momLen)
+            f_pushCap(arrHit3, 50.0 * ((sH >= p3U ? 1.0 : 0.0) + (sL <= p3D ? 1.0 : 0.0)), momLen)
+            f_pushCap(arrHit4, 50.0 * ((sH >= p4U ? 1.0 : 0.0) + (sL <= p4D ? 1.0 : 0.0)), momLen)
+
+        if not na(outRBud) and outRBud > 0.0
+            f_pushCap(arrHitRng, rngLog <= outRBud ? 100.0 : 0.0, momLen)
+
+        // 2. Causal standardized moments & empirical excursion ratio against uncalibrated prior rawSig
+        if not na(rawSig) and rawSig > 1e-8
+            f_pushCap(arrZStd, cRet / rawSig, momLen)
+            float avgEx = 0.5 * (math.max(0.0, math.log(sH / sO)) + math.max(0.0, math.log(sO / sL))) / rawSig
+            f_pushCap(arrAvgEx, avgEx, momLen)
+
+        int maxVarLen = math.max(lenSlow, momLen)
+        f_pushCap(arrCRet, cRet, maxVarLen)
+        f_pushCap(arrRS,   rs,   maxVarLen)
+        f_pushCap(arrNegV, cRet < 0.0 ? cRet * cRet : 0.0, maxVarLen)
+        f_pushCap(arrTotV, cRet * cRet, maxVarLen)
+        f_pushCap(arrRng,  rngLog, momLen)
+
+        if array.size(arrRng) >= 10
+            outRBud := budgetStat == "Median" ? f_arrMedian(arrRng) : f_arrMean(arrRng, array.size(arrRng))
+        outCalRng := f_arrMean(arrHitRng, momLen)
+
+        float vF = f_sessVar(arrCRet, arrRS, lenFast)
+        float vM = f_sessVar(arrCRet, arrRS, lenMed)
+        float vS = f_sessVar(arrCRet, arrRS, lenSlow)
+
+        if not na(vF) and not na(vM) and not na(vS)
+            float sumNegF   = f_arrSum(arrNegV, lenFast)
+            float sumTotF   = f_arrSum(arrTotV, lenFast)
+            float negShareF = sumTotF > 1e-12 ? (sumNegF / sumTotF) : 0.50
+            float vFEff     = useHarRsv ? math.max(1e-10, vF * (1.0 + 0.60 * (negShareF - 0.50))) : vF
+
+            // Toggleable Log-HAR Variance Cascade vs Linear HAR
+            float wSum   = math.max(wFast + wMed + wSlow, 1e-6)
+            float harVar = useLogHar ?
+                 math.exp((wFast * math.log(math.max(vFEff, 1e-10)) + wMed * math.log(math.max(vM, 1e-10)) + wSlow * math.log(math.max(vS, 1e-10))) / wSum) :
+                 (wFast * vFEff + wMed * vM + wSlow * vS) / wSum
+            rawSig := math.sqrt(math.max(harVar, 1e-10))
+            outRvr := math.sqrt(vFEff) / math.sqrt(vS)
+
+            int   cntEx     = array.size(arrAvgEx)
+            float meanEx    = f_arrMean(arrAvgEx, momLen)
+            float rawGamma  = (cntEx >= 10 and not na(meanEx)) ? (meanEx / THEO_EXCURSION) : 1.0
+            float gammaHeal = math.max(0.70, math.min(1.40, (float(cntEx) * rawGamma + 20.0) / (float(cntEx) + 20.0)))
+            outCalMult := useAutoCal ? gammaHeal : 1.0
+            outSig     := rawSig * outCalMult
+
+        int cntZ = array.size(arrZStd)
+        if cntZ >= 20
+            float meanZ = f_arrMean(arrZStd, cntZ)
+            float m2 = 0.0, float m3 = 0.0, float m4 = 0.0
+            for i = 0 to cntZ - 1
+                float d  = array.get(arrZStd, i) - meanZ
+                float d2 = d * d
+                m2 += d2
+                m3 += d2 * d
+                m4 += d2 * d2
+            m2 /= float(cntZ)
+            m3 /= float(cntZ)
+            m4 /= float(cntZ)
+            outRawS := m2 > 1e-10 ? m3 / math.pow(m2, 1.5) : 0.0
+            outRawK := m2 > 1e-10 ? (m4 / (m2 * m2)) - 3.0 : 0.0
+            outKurt := useCF ? math.max(0.0, math.min(3.5, outRawK)) : 0.0
+            float sLim = math.min(0.85, 0.35 + 0.30 * math.sqrt(outKurt))
+            outSkew := useCF ? math.max(-sLim, math.min(sLim, outRawS)) : 0.0
+
+        outCal1 := f_arrMean(arrHit1, momLen)
+        outCal2 := f_arrMean(arrHit2, momLen)
+        outCal3 := f_arrMean(arrHit3, momLen)
+        outCal4 := f_arrMean(arrHit4, momLen)
+
+        sO := na, sH := na, sL := na, sC := na
+
+    if startS
+        sO := open
+        sH := high
+        sL := low
+        sC := close
+    else if inS
+        sH := na(sH) ? high : math.max(sH, high)
+        sL := na(sL) ? low  : math.min(sL, low)
+        sC := close
+
+    [lastClose, outSig, outRvr, outSkew, outKurt, outRawS, outRawK, outCal1, outCal2, outCal3, outCal4, outCalMult, outRBud, outCalRng]
+
+// Fetch active engine data
+[dPrevClose, dSig, dRvr, dSkew, dKurt, dRawSkew, dRawKurt, dCal1, dCal2, dCal3, dCal4, dCalMult, dRBud, dCalRng] =
+     request.security(syminfo.tickerid, "D", f_dailyEngine(zLvl1, zLvl2, zLvl3, zLvl4), lookahead = barmerge.lookahead_on)
+
+[sPrevClose, sSig, sRvr, sSkew, sKurt, sRawSkew, sRawKurt, sCal1, sCal2, sCal3, sCal4, sCalMult, sRBud, sCalRng] =
+     request.security(syminfo.tickerid, "30", f_sessionEngine(activeSess, sessTz, zLvl1, zLvl2, zLvl3, zLvl4), lookahead = barmerge.lookahead_on)
+
+float mPrevClose = isDaily ? dPrevClose : sPrevClose
+float mSig       = isDaily ? dSig       : sSig
+float mRvr       = isDaily ? dRvr       : sRvr
+float mSkew      = isDaily ? dSkew      : sSkew
+float mKurt      = isDaily ? dKurt      : sKurt
+float mRawSkew   = isDaily ? dRawSkew   : sRawSkew
+float mRawKurt   = isDaily ? dRawKurt   : sRawKurt
+float mCal1      = isDaily ? dCal1      : sCal1
+float mCal2      = isDaily ? dCal2      : sCal2
+float mCal3      = isDaily ? dCal3      : sCal3
+float mCal4      = isDaily ? dCal4      : sCal4
+float mCalMult   = isDaily ? dCalMult   : sCalMult
+float mRBud      = isDaily ? dRBud      : sRBud
+float mCalRng    = isDaily ? dCalRng    : sCalRng
+
+// ===================================================================================================================
+// 4. Prior Same-Session Gaussian KDE-POC, Session Timer & Welford Anchored VWAP + Bands
+// ===================================================================================================================
+bool isDark  = theme == "Canonical Dark"
+bool inSess  = isDaily ? true : not na(time(timeframe.period, activeSess, sessTz))
+bool newSess = isDaily ? timeframe.change("D") : (inSess and not inSess[1])
+bool endSess = isDaily ? false : (not inSess and inSess[1])
+
+// Track session elapsed time for Remaining Volatility Budget (Brownian Bridge)
+var int   sessStartMs   = na
+var float lastSessDurMs = na
+if endSess and not na(sessStartMs)
+    float dMs = float(time - sessStartMs)
+    if dMs > 60000.0
+        lastSessDurMs := dMs
+if newSess
+    if isDaily and not na(sessStartMs)
+        float dMs = float(time - sessStartMs)
+        if dMs > 60000.0
+            lastSessDurMs := dMs
+    sessStartMs := time
+
+float totalSessMs = (sessPreset == "Custom" and not na(lastSessDurMs)) ? lastSessDurMs : (defaultDurMin * 60000.0)
+float elapsedMs   = (inSess and not na(sessStartMs)) ? math.max(0.0, float(time_close - sessStartMs)) : 0.0
+float remFrac     = (inSess and totalSessMs > 0.0) ? math.max(0.0, math.min(1.0, 1.0 - elapsedMs / totalSessMs)) : 0.0
+float remSigPts   = (inSess and not na(mSig)) ? (close * mSig * math.sqrt(remFrac)) : na
+
+var int   BINS        = 24
+var array<float> curBinVol = array.new<float>(BINS, 0.0)
+var float curSessHi   = na
+var float curSessLo   = na
+var float prevKdePoc  = na
+
+var float sessAnchor   = na
+var float sessHi       = na
+var float sessLo       = na
+var int   sessStartBar = na
+var array<float> lvlUp = array.new<float>(4, na)
+var array<float> lvlDn = array.new<float>(4, na)
+
+f_computeKdePoc(array<float> bins, float hi, float lo) =>
+    float res = na
+    if not na(hi) and not na(lo) and hi > lo
+        float step = (hi - lo) / float(BINS)
+        float bestDens = -1.0
+        int   bestIdx  = 0
+        for b = 0 to BINS - 1
+            float vPrev = b > 0        ? array.get(bins, b - 1) : array.get(bins, b)
+            float vCurr = array.get(bins, b)
+            float vNext = b < BINS - 1 ? array.get(bins, b + 1) : array.get(bins, b)
+            float dens  = 0.25 * vPrev + 0.50 * vCurr + 0.25 * vNext
+            if dens > bestDens
+                bestDens := dens
+                bestIdx  := b
+        res := lo + (float(bestIdx) + 0.5) * step
+    res
+
+if (isDaily and newSess) or (not isDaily and endSess)
+    float pocVal = f_computeKdePoc(curBinVol, curSessHi, curSessLo)
+    if not na(pocVal)
+        prevKdePoc := pocVal
+    array.fill(curBinVol, 0.0)
+    curSessHi := na
+    curSessLo := na
+
+if newSess
+    curSessHi := high
+    curSessLo := low
+else if inSess
+    curSessHi := na(curSessHi) ? high : math.max(curSessHi, high)
+    curSessLo := na(curSessLo) ? low  : math.min(curSessLo, low)
+
+if inSess and not na(curSessHi) and not na(curSessLo) and curSessHi > curSessLo and not na(volume) and volume > 0.0 and barstate.isconfirmed
+    float midPx = (high + low + close) / 3.0
+    int   bIdx  = int(math.floor((midPx - curSessLo) / (curSessHi - curSessLo) * float(BINS)))
+    bIdx := math.max(0, math.min(BINS - 1, bIdx))
+    array.set(curBinVol, bIdx, array.get(curBinVol, bIdx) + volume)
+
+// West/Welford Online Volume-Weighted Mean (VWAP) & Variance
+var float cumV     = 0.0
+var float vwapMean = na
+var float vwapM2   = 0.0
+
+if newSess
+    cumV     := 0.0
+    vwapMean := na
+    vwapM2   := 0.0
+
+if inSess and not na(volume) and volume > 0.0
+    float px    = hlc3
+    float prevV = cumV
+    cumV += volume
+    if prevV == 0.0
+        vwapMean := px
+        vwapM2   := 0.0
+    else
+        float delta = px - vwapMean
+        vwapMean += (volume / cumV) * delta
+        vwapM2   += volume * delta * (px - vwapMean)
+
+float vwapVal = (inSess and cumV > 0.0) ? vwapMean : na
+float vwapSd  = (inSess and cumV > 0.0) ? math.sqrt(math.max(vwapM2 / cumV, 0.0)) : na
+
+float vb1U = (not na(vwapVal) and not na(vwapSd)) ? vwapVal + vbMult1 * vwapSd : na
+float vb1D = (not na(vwapVal) and not na(vwapSd)) ? vwapVal - vbMult1 * vwapSd : na
+float vb2U = (not na(vwapVal) and not na(vwapSd)) ? vwapVal + vbMult2 * vwapSd : na
+float vb2D = (not na(vwapVal) and not na(vwapSd)) ? vwapVal - vbMult2 * vwapSd : na
+float vb3U = (not na(vwapVal) and not na(vwapSd)) ? vwapVal + vbMult3 * vwapSd : na
+float vb3D = (not na(vwapVal) and not na(vwapSd)) ? vwapVal - vbMult3 * vwapSd : na
+
+color cVwapLine = isDark ? color.new(#22D3EE, 10) : color.new(#0B4F6C, 5)
+plot(showVwap ? vwapVal : na, "Session VWAP", color = cVwapLine, linewidth = 2, style = plot.style_linebr)
+
+plot(showVwap and showVb1 ? vb1U : na, "VWAP +Band 1", color = vbCol1, linewidth = 1, style = plot.style_linebr, linestyle = plot.linestyle_dashed)
+plot(showVwap and showVb1 ? vb1D : na, "VWAP -Band 1", color = vbCol1, linewidth = 1, style = plot.style_linebr, linestyle = plot.linestyle_dashed)
+plot(showVwap and showVb2 ? vb2U : na, "VWAP +Band 2", color = vbCol2, linewidth = 1, style = plot.style_linebr)
+plot(showVwap and showVb2 ? vb2D : na, "VWAP -Band 2", color = vbCol2, linewidth = 1, style = plot.style_linebr)
+plot(showVwap and showVb3 ? vb3U : na, "VWAP +Band 3", color = vbCol3, linewidth = 1, style = plot.style_linebr)
+plot(showVwap and showVb3 ? vb3D : na, "VWAP -Band 3", color = vbCol3, linewidth = 1, style = plot.style_linebr)
+
+// ===================================================================================================================
+// 5. Level Projection, Canonical Lab Drawing Engine, Dynamic Exhaustion Caps & Confluence Circles
+// ===================================================================================================================
+color cAnchor = isDark ? #EF4444 : #D9383A                   // Crisp Crimson Anchor
+color cL1     = isDark ? #94A3B8 : color.new(#4A6B82, 15)    // Inner Oceanic Slate
+color cL2     = isDark ? #38BDF8 : #0B4F6C                   // Core Deep Oceanic Teal
+color cL3     = isDark ? #60A5FA : #012A4A                   // Extreme Abyssal Navy
+color cL4     = isDark ? #FB7185 : #9E1B32                   // Tail Deep Crimson
+color cPoc    = isDark ? #7DD3FC : #2B5B84                   // Pelagic Steel Blue
+color cCap    = isDark ? #F59E0B : #B45309                   // Range Budget Exhaustion Cap (Amber/Bronze)
+
+var array<line>  curLines  = array.new<line>()
+var array<label> curLabels = array.new<label>()
+var line  capUpLn = na
+var line  capDnLn = na
+var label capUpLb = na
+var label capDnLb = na
+
+f_addLvl(int x0, float y, color col, string st, int w, string txt) =>
+    if not na(y)
+        array.push(curLines, line.new(x0, y, x0 + 1, y, color = col, style = st, width = w))
+        if showLabels and txt != ""
+            array.push(curLabels, label.new(x0 + 1, y, txt, style = label.style_label_left, color = color.new(col, 100), textcolor = col, size = size.tiny))
+    true
+
+if newSess
+    sessHi       := high
+    sessLo       := low
+    sessStartBar := bar_index
+    for lb in curLabels
+        label.delete(lb)
+    array.clear(curLabels)
+    array.clear(curLines)
+    if not na(capUpLb)
+        label.delete(capUpLb)
+        capUpLb := na
+    if not na(capDnLb)
+        label.delete(capDnLb)
+        capDnLb := na
+    capUpLn := na
+    capDnLn := na
+
+    sessAnchor := isDaily ? (anchorMode == "Prior Close" ? (na(mPrevClose) ? open : mPrevClose) : open) : open
+
+    if not na(sessAnchor) and sessAnchor > 0.0 and not na(mSig) and mSig > 0.0
+        array<float>  zGrid = array.from(zLvl1, zLvl2, zLvl3, zLvl4)
+        array<bool>   sGrid = array.from(showL1, showL2, showL3, showL4)
+        array<color>  cGrid = array.from(cL1, cL2, cL3, cL4)
+        array<string> nGrid = array.from(
+             f_fmtPct(pct1) + " Touch",
+             f_fmtPct(pct2) + " Touch",
+             f_fmtPct(pct3) + " Touch",
+             f_fmtPct(pct4) + " Touch")
+
+        int x0 = bar_index
+        f_addLvl(x0, sessAnchor, cAnchor, line.style_solid, 2, shortSessName + " Anchor " + str.tostring(sessAnchor, format.mintick))
+
+        if showKdePoc and not na(prevKdePoc)
+            f_addLvl(x0, prevKdePoc, cPoc, line.style_dashed, 1, "Prior KDE-POC " + str.tostring(prevKdePoc, format.mintick))
+
+        for j = 0 to 3
+            float zBase = array.get(zGrid, j)
+            float zUp   = f_cfZ( zBase, mSkew, mKurt)
+            float zDn   = f_cfZ(-zBase, mSkew, mKurt)
+            float pxUp  = sessAnchor * math.exp(zUp * mSig)
+            float pxDn  = sessAnchor * math.exp(zDn * mSig)
+            array.set(lvlUp, j, pxUp)
+            array.set(lvlDn, j, pxDn)
+
+            if array.get(sGrid, j)
+                color  col = array.get(cGrid, j)
+                string nm  = array.get(nGrid, j)
+                int    lw  = j == 1 or j == 3 ? 2 : 1
+                string ls  = j == 0 ? line.style_dotted : j == 1 ? line.style_solid : line.style_dashed
+                f_addLvl(x0, pxUp, col, ls, lw, nm + " ↑  " + str.tostring(pxUp, format.mintick))
+                f_addLvl(x0, pxDn, col, ls, lw, nm + " ↓  " + str.tostring(pxDn, format.mintick))
+else if inSess
+    sessHi := na(sessHi) ? high : math.max(sessHi, high)
+    sessLo := na(sessLo) ? low  : math.min(sessLo, low)
+
+// Dynamic Session High/Low-Anchored Range Budget Exhaustion Caps
+float capUp = (inSess and not na(sessLo) and sessLo > 0.0 and not na(mRBud) and mRBud > 0.0) ? sessLo * math.exp( mRBud) : na
+float capDn = (inSess and not na(sessHi) and sessHi > 0.0 and not na(mRBud) and mRBud > 0.0) ? sessHi * math.exp(-mRBud) : na
+
+if inSess
+    int xRight = bar_index + (barstate.islast ? projBars : 0)
+    for ln in curLines
+        line.set_x2(ln, xRight)
+    for lb in curLabels
+        label.set_x(lb, xRight)
+
+    if showBudget and not na(capUp) and not na(capDn) and not na(sessStartBar)
+        if na(capUpLn)
+            capUpLn := line.new(sessStartBar, capUp, xRight, capUp, color = cCap, style = line.style_dashed, width = 1)
+        else
+            line.set_xy1(capUpLn, sessStartBar, capUp)
+            line.set_xy2(capUpLn, xRight, capUp)
+
+        if na(capDnLn)
+            capDnLn := line.new(sessStartBar, capDn, xRight, capDn, color = cCap, style = line.style_dashed, width = 1)
+        else
+            line.set_xy1(capDnLn, sessStartBar, capDn)
+            line.set_xy2(capDnLn, xRight, capDn)
+
+        if showLabels
+            string uTxt = "Budget Cap ↑  " + str.tostring(capUp, format.mintick)
+            string dTxt = "Budget Cap ↓  " + str.tostring(capDn, format.mintick)
+            if na(capUpLb)
+                capUpLb := label.new(xRight, capUp, uTxt, style = label.style_label_left, color = color.new(cCap, 100), textcolor = cCap, size = size.tiny)
+            else
+                label.set_xy(capUpLb, xRight, capUp)
+                label.set_text(capUpLb, uTxt)
+            if na(capDnLb)
+                capDnLb := label.new(xRight, capDn, dTxt, style = label.style_label_left, color = color.new(cCap, 100), textcolor = cCap, size = size.tiny)
+            else
+                label.set_xy(capDnLb, xRight, capDn)
+                label.set_text(capDnLb, dTxt)
+
+if barstate.islast
+    while array.size(line.all) > keepSess * 14
+        line.delete(array.get(line.all, 0))
+
+// On-Chart Confluence Circles: Confirmed tag of enabled HAR-CF L2/L3/L4 + spatial confluence with enabled VWAP Band
+f_nearVwapUp(float lvl, float tol) =>
+    (showVb1 and not na(vb1U) and math.abs(vb1U - lvl) <= tol) or
+     (showVb2 and not na(vb2U) and math.abs(vb2U - lvl) <= tol) or
+     (showVb3 and not na(vb3U) and math.abs(vb3U - lvl) <= tol)
+
+f_nearVwapDn(float lvl, float tol) =>
+    (showVb1 and not na(vb1D) and math.abs(vb1D - lvl) <= tol) or
+     (showVb2 and not na(vb2D) and math.abs(vb2D - lvl) <= tol) or
+     (showVb3 and not na(vb3D) and math.abs(vb3D - lvl) <= tol)
+
+float confTol  = (not na(sessAnchor) and not na(mSig)) ? (0.18 * sessAnchor * mSig) : 0.0
+float minVbUp  = showVb1 ? vb1U : showVb2 ? vb2U : showVb3 ? vb3U : na
+float maxVbDn  = showVb1 ? vb1D : showVb2 ? vb2D : showVb3 ? vb3D : na
+
+bool rawConfUp = false
+bool rawConfDn = false
+if inSess and barstate.isconfirmed and not na(vwapVal) and confTol > 0.0
+    array<bool> sOuter = array.from(showL2, showL3, showL4)
+    for idx = 0 to 2
+        if array.get(sOuter, idx)
+            float uLvl = array.get(lvlUp, idx + 1)
+            float dLvl = array.get(lvlDn, idx + 1)
+            if not na(uLvl) and high >= uLvl and low <= uLvl and ((not na(minVbUp) and high >= minVbUp) or f_nearVwapUp(uLvl, confTol))
+                rawConfUp := true
+            if not na(dLvl) and low <= dLvl and high >= dLvl and ((not na(maxVbDn) and low <= maxVbDn) or f_nearVwapDn(dLvl, confTol))
+                rawConfDn := true
+
+var int lastConfUpBar = -999
+var int lastConfDnBar = -999
+bool plotConfUp = showConf and rawConfUp and (bar_index - lastConfUpBar >= 5)
+bool plotConfDn = showConf and rawConfDn and (bar_index - lastConfDnBar >= 5)
+if plotConfUp
+    lastConfUpBar := bar_index
+if plotConfDn
+    lastConfDnBar := bar_index
+
+plotshape(plotConfUp, title = "Upper HAR-CF × VWAP Confluence", style = shape.circle, location = location.abovebar,
+     color = isDark ? #FB7185 : #9E1B32, size = size.tiny)
+plotshape(plotConfDn, title = "Lower HAR-CF × VWAP Confluence", style = shape.circle, location = location.belowbar,
+     color = isDark ? #22D3EE : #0B4F6C, size = size.tiny)
+
+// ===================================================================================================================
+// 6. Canonical Lab Telemetry HUD (v2.4 Layout + 2 Compact Range Budget Rows)
+// ===================================================================================================================
+color bgMain  = isDark ? #0A1929 : color.new(#F4F7F9, 5)
+color bgHead  = isDark ? #132A40 : #E6EEF4
+color txtMain = isDark ? #F1F5F9 : #012A4A
+color txtDim  = isDark ? #8BA7BD : #4A6B82
+color brdCol  = isDark ? #24415A : #C5D5E0
+
+color cCalm   = #0B4F6C
+color cComp   = #2B5B84
+color cShock  = #9E1B32
+color cExhBg  = isDark ? color.new(#9E1B32, 55) : color.new(#9E1B32, 85)
+color cWarnBg = isDark ? color.new(#B45309, 60) : color.new(#B45309, 86)
+
+f_tpos(string p) =>
+    switch p
+        "Top Left"     => position.top_left
+        "Bottom Right" => position.bottom_right
+        "Bottom Left"  => position.bottom_left
+        => position.top_right
+
+f_tsize(string s) => s == "Tiny" ? size.tiny : s == "Normal" ? size.normal : size.small
+
+var table hud = table.new(f_tpos(hudPos), 4, 12, bgcolor = bgMain, border_color = brdCol, border_width = 1, frame_color = brdCol, frame_width = 1)
+
+f_cell(int c, int r, string txt, color tc, color bg, bool left = false) =>
+    table.cell(hud, c, r, txt, text_color = tc, bgcolor = bg, text_size = f_tsize(hudSize), text_font_family = font.family_monospace, text_halign = left ? text.align_left : text.align_center)
+
+f_px(float v) => na(v) ? "—" : str.tostring(v, format.mintick)
+
+if barstate.islast and showHud
+    string regTxt = na(mRvr) ? "N/A" : mRvr > 1.25 ? "EXPANSION" : mRvr < 0.80 ? "COMPRESSED" : "EQUILIBRIUM"
+    color  regCol = na(mRvr) ? bgHead : mRvr > 1.25 ? cShock : mRvr < 0.80 ? cComp : cCalm
+
+    float zLive  = (not na(sessAnchor) and sessAnchor > 0.0 and not na(mSig) and mSig > 0.0) ? math.log(close / sessAnchor) / mSig : na
+    float pLive  = na(zLive) ? na : 200.0 * f_normTailProb(math.abs(zLive))
+    float sigPts = (not na(sessAnchor) and not na(mSig)) ? sessAnchor * mSig : na
+    float vwapZ  = (not na(vwapVal) and not na(vwapSd) and vwapSd > 0.0) ? (close - vwapVal) / vwapSd : na
+
+    // Range Budget / Gas Tank Metrics
+    float curRngLog = (not na(sessHi) and not na(sessLo) and sessLo > 0.0 and sessHi >= sessLo) ? math.log(sessHi / sessLo) : na
+    float usedPct   = (not na(curRngLog) and not na(mRBud) and mRBud > 0.0) ? (curRngLog / mRBud) * 100.0 : na
+    float leftPct   = not na(usedPct) ? math.max(0.0, 100.0 - usedPct) : na
+    float usedPts   = (not na(sessHi) and not na(sessLo)) ? (sessHi - sessLo) : na
+    float budPts    = (not na(capUp) and not na(sessLo)) ? (capUp - sessLo) : ((not na(sessAnchor) and not na(mRBud)) ? sessAnchor * (math.exp(mRBud) - 1.0) : na)
+    float leftPts   = (not na(budPts) and not na(usedPts)) ? math.max(0.0, budPts - usedPts) : na
+    bool  isExh     = not na(usedPct) and usedPct >= 100.0
+    bool  isNearExh = not na(usedPct) and usedPct >= 80.0 and not isExh
+
+    table.merge_cells(hud, 0, 0, 3, 0)
+    f_cell(0, 0, "HAR-CF [" + shortSessName + "] · " + syminfo.ticker + " · " + regTxt + " (RVR " + (na(mRvr) ? "—" : str.tostring(mRvr, "0.00")) + ")",
+         color.white, regCol, true)
+
+    table.merge_cells(hud, 0, 1, 3, 1)
+    string remStr = na(remSigPts) ? "Off-Sess" : ("±" + f_px(remSigPts) + " (" + str.tostring(remFrac * 100.0, "0") + "%)")
+    string volStr = "1σ HAR: " + f_px(sigPts) + " (" + (na(mSig) ? "—" : str.tostring(mSig * 100.0, "0.00") + "%") + ") · Rem 1σ: " + remStr
+    f_cell(0, 1, volStr, txtMain, bgHead, true)
+
+    table.merge_cells(hud, 0, 2, 3, 2)
+    string flags = (useCF ? "CF" : "NORM") + (useHarRsv ? "·RSV" : "") + (useLogHar ? "·LOG" : "") + (useAutoCal ? "·×" + str.tostring(mCalMult, "0.00") : "")
+    f_cell(0, 2, "Skew " + str.tostring(mRawSkew, "+0.00;-0.00") + " · Kurt " + str.tostring(mRawKurt, "+0.00;-0.00") + " [" + flags + "]", txtDim, bgMain, true)
+
+    array<string> hdr = array.from("TOUCH PROB", "UP", "DOWN", "EMP CAL")
+    for c = 0 to 3
+        f_cell(c, 3, array.get(hdr, c), txtDim, bgHead, c == 0)
+
+    array<string> pNames = array.from(
+         f_fmtPct(pct1) + " L1",
+         f_fmtPct(pct2) + " L2",
+         f_fmtPct(pct3) + " L3",
+         f_fmtPct(pct4) + " L4")
+    array<string> cals   = array.from(
+         na(mCal1) ? "—" : str.tostring(mCal1, "0.0") + "%",
+         na(mCal2) ? "—" : str.tostring(mCal2, "0.0") + "%",
+         na(mCal3) ? "—" : str.tostring(mCal3, "0.0") + "%",
+         na(mCal4) ? "—" : str.tostring(mCal4, "0.0") + "%")
+    color cHit = isDark ? color.new(#0B4F6C, 40) : color.new(#0B4F6C, 82)
+
+    for j = 0 to 3
+        float yu = array.get(lvlUp, j)
+        float yd = array.get(lvlDn, j)
+        bool  hu = not na(yu) and not na(sessHi) and sessHi >= yu
+        bool  hd = not na(yd) and not na(sessLo) and sessLo <= yd
+        f_cell(0, j + 4, array.get(pNames, j), txtMain, bgMain, true)
+        f_cell(1, j + 4, f_px(yu) + (hu ? " ✓" : ""), hu ? txtMain : txtDim, hu ? cHit : bgMain)
+        f_cell(2, j + 4, f_px(yd) + (hd ? " ✓" : ""), hd ? txtMain : txtDim, hd ? cHit : bgMain)
+        f_cell(3, j + 4, array.get(cals, j), txtDim, bgMain)
+
+    // Row 8: Exhaustion Cap Prices + Empirical Containment EMP CAL
+    color capRowBg = isExh ? cExhBg : isNearExh ? cWarnBg : bgMain
+    string budLbl  = "BUDGET (" + (budgetStat == "Median" ? "MED" : "AVG") + ")"
+    f_cell(0, 8, budLbl, cCap, capRowBg, true)
+    f_cell(1, 8, f_px(capUp) + (isExh ? " !" : ""), isExh ? cShock : txtMain, capRowBg)
+    f_cell(2, 8, f_px(capDn) + (isExh ? " !" : ""), isExh ? cShock : txtMain, capRowBg)
+    f_cell(3, 8, na(mCalRng) ? "—" : str.tostring(mCalRng, "0.0") + "% in", txtDim, capRowBg)
+
+    // Row 9: Gas Tank Telemetry (Range Used vs. Gas Left)
+    table.merge_cells(hud, 0, 9, 3, 9)
+    string gasStr = na(usedPct) ? "Range Budget: Off-Sess / Warmup" :
+         isExh ? ("Range Used: " + f_px(usedPts) + " (" + str.tostring(usedPct, "0") + "%)  ·  EXHAUSTED (0 left)") :
+         ("Range Used: " + f_px(usedPts) + " (" + str.tostring(usedPct, "0") + "%)  ·  Gas Left: " + f_px(leftPts) + " (" + str.tostring(leftPct, "0") + "%)")
+    f_cell(0, 9, gasStr, isExh ? cShock : isNearExh ? cCap : txtMain, isExh ? cExhBg : bgHead, true)
+
+    table.merge_cells(hud, 0, 10, 3, 10)
+    f_cell(0, 10, "Live Z: " + (na(zLive) ? "—" : str.tostring(zLive, "+0.00;-0.00") + "σ") +
+         "  ·  Touch p: " + (na(pLive) ? "—" : str.tostring(math.min(100.0, pLive), "0.0") + "%"),
+         txtMain, bgMain, true)
+
+    table.merge_cells(hud, 0, 11, 3, 11)
+    f_cell(0, 11, "Prior KDE-POC: " + f_px(prevKdePoc) + "  ·  VWAP: " + f_px(vwapVal) +
+         (na(vwapZ) ? "" : " (" + str.tostring(vwapZ, "+0.00;-0.00") + "σ)"), txtDim, bgHead, true)
